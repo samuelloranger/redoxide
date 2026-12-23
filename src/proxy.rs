@@ -1,3 +1,4 @@
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -5,6 +6,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::{Duration, timeout};
 
+use crate::config::ProxyConfig;
 use crate::protocol::handshake::{Handshake, parse_handshake, parse_login_start};
 use crate::protocol::packet::{encode_packet, encode_string, read_packet};
 use crate::protocol::varint::encode_varint;
@@ -366,17 +368,53 @@ where
 
 /// Connect to the real server, send a status ping, and extract protocol version + version name.
 pub async fn probe_server_version(target: &str) -> Option<(i32, String)> {
-    use tokio::time::timeout as probe_timeout;
+    let host = target.split(':').next().unwrap_or("localhost");
+    let port: u16 = target
+        .split(':')
+        .nth(1)
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(25565);
+    match probe_status(target, host, port, Duration::from_secs(8)).await {
+        Ok(version) => Some(version),
+        Err(e) => {
+            tracing::debug!("Version probe failed: {e:#}");
+            None
+        }
+    }
+}
 
-    let result = probe_timeout(Duration::from_secs(8), async {
+/// Container health probe: ask the running proxy for its own status. The proxy
+/// answers a status ping itself, so this never wakes the Minecraft server.
+pub async fn healthcheck(config: &ProxyConfig) -> anyhow::Result<()> {
+    let mut addr: SocketAddr = config
+        .bind
+        .parse()
+        .with_context(|| format!("parsing proxy.bind {:?}", config.bind))?;
+    if addr.ip().is_unspecified() {
+        addr.set_ip(match addr.ip() {
+            IpAddr::V4(_) => Ipv4Addr::LOCALHOST.into(),
+            IpAddr::V6(_) => Ipv6Addr::LOCALHOST.into(),
+        });
+    }
+    probe_status(
+        &addr.to_string(),
+        &config.server_address,
+        addr.port(),
+        Duration::from_secs(3),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Status-ping `target`, naming `host`:`port` in the handshake.
+async fn probe_status(
+    target: &str,
+    host: &str,
+    port: u16,
+    max_wait: Duration,
+) -> anyhow::Result<(i32, String)> {
+    timeout(max_wait, async {
         let mut stream = TcpStream::connect(target).await?;
-
-        let host = target.split(':').next().unwrap_or("localhost");
-        let port: u16 = target
-            .split(':')
-            .nth(1)
-            .and_then(|p| p.parse().ok())
-            .unwrap_or(25565);
 
         let mut hs_data = Vec::new();
         hs_data.extend_from_slice(&encode_varint(0));
@@ -409,19 +447,8 @@ pub async fn probe_server_version(target: &str) -> Option<(i32, String)> {
             .to_string();
         anyhow::Ok((protocol, version))
     })
-    .await;
-
-    match result {
-        Ok(Ok(v)) => Some(v),
-        Ok(Err(e)) => {
-            tracing::debug!("Version probe failed: {e:#}");
-            None
-        }
-        Err(_) => {
-            tracing::debug!("Version probe timed out");
-            None
-        }
-    }
+    .await
+    .context("status probe timed out")?
 }
 
 #[cfg(test)]
@@ -461,6 +488,29 @@ mod tests {
     fn test_state(startup_timeout_secs: u64) -> Arc<SharedState> {
         let docker = DockerClient::new("redoxide-test-nonexistent-container".to_string()).unwrap();
         SharedState::new(test_config(startup_timeout_secs), docker)
+    }
+
+    #[tokio::test]
+    async fn healthcheck_passes_on_a_live_proxy_without_waking_the_server() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut proxy = test_config(1).proxy;
+        // Unspecified bind, as shipped in config.example.toml.
+        proxy.bind = format!("0.0.0.0:{}", listener.local_addr().unwrap().port());
+        let state = test_state(1);
+        let shared = state.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            handle_connection(stream, shared).await;
+        });
+
+        healthcheck(&proxy).await.unwrap();
+        assert!(matches!(state.current_state(), ServerState::Stopped));
+
+        server.await.unwrap();
+        assert!(
+            healthcheck(&proxy).await.is_err(),
+            "nothing listens any more"
+        );
     }
 
     #[tokio::test]
