@@ -13,6 +13,9 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let config = config::load("config.toml")?;
+    if std::env::args().nth(1).as_deref() == Some("healthcheck") {
+        return proxy::healthcheck(&config.proxy).await;
+    }
     info!(
         bind = %config.proxy.bind,
         server = %config.proxy.server_address,

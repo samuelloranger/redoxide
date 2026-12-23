@@ -19,4 +19,8 @@ COPY config.example.toml /config.example.toml
 
 EXPOSE 25565
 
+# A real status ping: a hung proxy still accepts TCP connections.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+  CMD ["/redoxide", "healthcheck"]
+
 ENTRYPOINT ["/redoxide"]
